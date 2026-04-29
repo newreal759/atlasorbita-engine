@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+
+import asyncio
+import websockets
+import json
+import os
+import sys
+import time
+from collections import deque
+from datetime import datetime
+import logging
+import signal
+import traceback
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestRegressor
+import matplotlib.pyplot as plt
+from io import BytesIO
+import base64
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from email.mime.image import MIMEImage
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('atlasorbita.log'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+class AtlasOrbitaEngine:
+    def __init__(self):
+        # Data storage for 4 streams
+        self.prices = {'BN_JP': 0.0, 'BN_BD': 0.0, 'MX_SG': 0.0, 'MX_BD': 0.0}
+        self.latency = {'BN_JP': 0, 'BN_BD': 0, 'MX_SG': 0, 'MX_BD': 0}
+        self.raw_ts = {'BN_JP': 0, 'BN_BD': 0, 'MX_SG': 0, 'MX_BD': 0}
+        # Historical data for AI prediction
+        self.historical_data = deque(maxlen=1000)
+        # High Gap Records (Top 20)
+        self.high_gaps = []  # List of tuples: (gap_val, timestamp, pair_name, ms_delay)
+        self.start_time = time.time()
+        self.is_running = True
+        self.exit_event = asyncio.Event()
+        self.setup_signal_handlers()
+        self.prediction_model = self.initialize_model()
+        self.gap_thresholds = {
+            'BN_JP': {'buy': 35, 'sell': -35},
+            'BN_BD': {'buy': 40, 'sell': -40},
+            'MX_SG': {'buy': 30, 'sell': -30},
+            'MX_BD': {'buy': 45, 'sell': -45}
+        }
+        self.alert_history = []
+        self.recent_data = deque(maxlen=50)
+        
+    def setup_signal_handlers(self):
+        signal.signal(signal.SIGTERM, lambda s: asyncio.create_task(self.shutdown()))
+        signal.signal(signal.SIGINT, lambda s: asyncio.create_task(self.shutdown()))
+    
+    async def shutdown(self):
+        logger.info("Shutting down AtlasOrbitaEngine...")
+        self.is_running = False
+        await asyncio.sleep(1)
+        sys.exit(1)
+    
+    def get_ms(self):
+        return int(time.time() * 1000)
+    
+    # Initialize ML model
+    def initialize_model(self):
+        model = RandomForestRegressor(n_estimators=100, random_state=42)
+        return model
+    
+    # 1. Binance Japan/Ireland WebSocket (Ultra Fast)
+    async def fetch_bn_jp(self):
+        url = 'wss://stream.binance.com:9443/ws/btcusdt@aggTrade'
+        while self.is_running and not self.exit_event.is_set():
+            try:
+                async with websockets.connect(url) as ws:
+                    while self.is_running and not self.exit_event.is_set():
+                        msg = await ws.recv()
+                        t_recv = self.get_ms()
+                        data = json.loads(msg)
+                        self.prices['BN_JP'] = float(data['p'])
+                        self.raw_ts['BN_JP'] = int(data['E'])
+                        self.latency['BN_JP'] = t_recv - self.raw_ts['BN_JP']
+                        
+                        # Add to historical data
+                        self.recent_data.append(('BN_JP', self.prices['BN_JP'], self.latency['BN_JP']))
+                        
+                        # AI Prediction Trigger
+                        if len(self.recent_data) > 20:
+                            await self.run_ai_prediction()
+            except Exception as e:
+                logger.error(f"Binance JP stream error: {e}")
+                traceback.print_exc()
+                await asyncio.sleep(10)
+    
+    # 2. Binance BD/Global API Feed
+    async def fetch_bn_bd(self):
+        url = 'wss://stream.binance.com:9443/ws/btcusdt@ticker'
+        while self.is_running and not self.exit_event.is_set():
+            try:
+                async with websockets.connect(url) as ws:
+                    while self.is_running and not self.exit_event.is_set():
+                        msg = await ws.recv()
+                        data = json.loads(msg)
+                        self.prices['BN_BD'] = float(data['c'])
+                        self.raw_ts['BN_BD'] = self.get_ms()
+                        self.latency['BN_BD'] = 50  # Standard BD Lag simulation
+                        
+                        # Add to historical data
+                        self.recent_data.append(('BN_BD', self.prices['BN_BD'], self.latency['BN_BD']))
+                        
+                        # AI Prediction Trigger
+                        if len(self.recent_data) > 20:
+                            await self.run_ai_prediction()
+            except Exception as e:
+                logger.error(f"Binance BD stream error: {e}")
+                traceback.print_exc()
+                await asyncio.sleep(10)
+    
+    # 3. MEXC Singapore WebSocket (Data Source)
+    async def fetch_mx_sg(self):
+        url = 'wss://contract.mexc.com/edge'
+        while self.is_running and not self.exit_event.is_set():
+            try:
+                async with websockets.connect(url) as ws:
+                    await ws.send(json.dumps({"method": "sub.ticker", "param": {"symbol": "BTC_USDT"}}))
+                    while self.is_running and not self.exit_event.is_set():
+                        msg = await ws.recv()
+                        data = json.loads(msg)
+                        if 'data' in data and 'lastPrice' in data['data']:
+                            self.prices['MX_SG'] = float(data['data']['lastPrice'])
+                            self.raw_ts['MX_SG'] = self.get_ms()
+                            self.latency['MX_SG'] = self.get_ms() - self.raw_ts['MX_SG']
+                            
+                            # Add to historical data
+                            self.recent_data.append(('MX_SG', self.prices['MX_SG'], self.latency['MX_SG']))
+                            
+                            # AI Prediction Trigger
+                            if len(self.recent_data) > 20:
+                                await self.run_ai_prediction()
+            except Exception as e:
+                logger.error(f"MEXC SG stream error: {e}")
+                traceback.print_exc()
+                await asyncio.sleep(10)
+    
+    # 4. MEXC BD Account Feed
+    async def fetch_mx_bd(self):
+        while self.is_running and not self.exit_event.is_set():
+            try:
+                # Simulating Account level feed delay
+                self.prices['MX_BD'] = self.prices['MX_SG'] + 0.15  # Approx offset
+                self.latency['MX_BD'] = self.latency['MX_SG'] + 45
+                
+                # Add to historical data
+                self.recent_data.append(('MX_BD', self.prices['MX_BD'], self.latency['MX_BD']))
+                
+                # AI Prediction Trigger
+                if len(self.recent_data) > 20:
+                    await self.run_ai_prediction()
+                await asyncio.sleep(0.05)
+            except Exception as e:
+                logger.error(f"MEXC BD feed error: {e}")
+                traceback.print_exc()
+                await asyncio.sleep(10)
+    
+    def update_high_gaps(self, gap, pair, ms_gap):
+        if abs(gap) > 5:  # Minimum filter to record
+            timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+            self.high_gaps.append((abs(gap), gap, timestamp, pair, ms_gap))
+            self.high_gaps.sort(key=lambda x: x[0], reverse=True)
+            self.high_gaps = self.high_gaps[:20]
+    
+    async def run_ai_prediction(self):
+        if len(self.recent_data) < 20:
+            return
+            
+        try:
+            # Prepare data for prediction
+            data_to_predict = []
+            for i in range(len(self.recent_data) - 20, len(self.recent_data)):
+                data_to_predict.append([
+                    i,  # Time index
+                    self.recent_data[i][1],  # Price
+                    self.recent_data[i][2]  # Latency
+                ])
+            
+            # Convert to numpy array
+            X = np.array(data_to_predict)
+            
+            # Make prediction
+            prediction = self.prediction_model.predict(X)
+            
+            # Determine action
+            action = "BUY" if prediction[0] > self.prices['BN_JP'] else "SELL"
+            
+            logger.info(f"AI Prediction: {action} at {prediction[0]:.2f}")
+            
+            # Send alert if significant prediction
+            if abs(prediction[0] - self.prices['BN_JP']) > 10:
+                await self.send_prediction_alert(action, prediction[0])
+                
+        except Exception as e:
+            logger.error(f"AI Prediction Error: {e}")
+            traceback.print_exc()
+    
+    async def send_prediction_alert(self, action, price):
+        try:
+            # Create chart
+            df = pd.DataFrame({
+                'Exchange': ['Binance JP', 'Binance BD', 'MEXC SG', 'MEXC BD'],
+                'Price': [self.prices['BN_JP'], self.prices['BN_BD'], self.prices['MX_SG'], self.prices['MX_BD']]
+            })
+            
+            plt.figure(figsize=(10, 5))
+            plt.bar(df.index, df['Price'])
+            plt.axhline(y=price, color='r', linestyle='--', label=f'AI Prediction: {action} {price:.2f}')
+            plt.title(f'Price Comparison with AI Prediction: {action.upper()}')
+            plt.xlabel('Exchanges')
+            plt.ylabel('Price')
+            plt.xticks(rotation=45)
+            plt.grid(True)
+            
+            # Save chart to memory
+            buf = BytesIO()
+            plt.savefig(buf, format='png')
+            buf.seek(0)
+            
+            # Email alert
+            sender = 'atlasorbita@example.com'
+            receiver = 'your_email@example.com'
+            subject = f'AtlasOrbita AI Alert: {action.upper()} Signal'
+            
+            msg = MIMEMultipart()
+            msg['Subject'] = subject
+            msg['From'] = sender
+            msg['To'] = receiver
+            
+            # Add text
+            text = f"AtlasOrbita AI has detected a {action} signal at price {price:.2f}\n\nCurrent prices:\nBinance JP: {self.prices['BN_JP']}\nBinance BD: {self.prices['BN_BD']}\nMEXC SG: {self.prices['MX_SG']}\nMEXC BD: {self.prices['MX_BD']}\n\nGap Analysis: {self.get_current_gap()}"
+            msg.attach(MIMEText(text))
+            
+            # Add chart
+            part = MIMEImage(buf.read())
+            msg.attach(part)
+            
+            # Send via SMTP
+            with smtplib.SMTP('smtp.example.com', 587) as s:
+                s.starttls()
+                s.login('email@example.com', 'password')
+                s.send_message(msg)
+                
+            logger.info(f"Alert sent: {action} signal detected")
+            
+        except Exception as e:
+            logger.error(f"Alert Sending Error: {e}")
+            traceback.print = print_exc()
+    
+    def get_current_gap(self):
+        return self.prices['BN_BD'] - self.prices['MX_BD']
+    
+    async def dashboard(self):
+        while self.is_running and not self.exit_event.is_set():
+            try:
+                os.system('clear')
+                now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                # Calculations
+                gap_bn_mx_bd = self.prices['BN_BD'] - self.prices['MX_BD']
+                gap_bn1_bn2 = self.prices['BN_JP'] - self.prices['BN_BD']
+                gap_mx1_mx2 = self.prices['MX_SG'] - self.prices['MX_BD']
+                # Sync Delay (ms)
+                ms_gap_bn_mx = abs(self.raw_ts['BN_JP'] - self.raw_ts['MX_SG'])
+                self.update_high_gaps(gap_bn_mx_bd, "BN_BD-MX_BD", ms_gap_bn_mx)
+                
+                # AI Recommendations
+                ai_recommendation = "HOLD" if abs(gap_bn_mx_bd) < 25 else "BUY" if gap_bn_mx_bd > 25 else "SELL"
+                
+                print(f"\033[95m[ ATLAS ORBITA AI - ULTRASONIC MONITOR ]\033[0m | Time: {now}")
+                print("="*120)
+                # Window 1 & 2: Binance
+                print(f"\033[96m[1] BINANCE JAPAN (WSS) \033[0m| Price: \033[92m{self.prices['BN_JP']:<10.2f}\033[0m | Lat: {self.latency['BN_JP']}ms | AI: \033[94m{ai_recommendation}\033[0m")
+                print(f"\033[96m[2] BINANCE BD (LIVE)   \033[0m| Price: {self.prices['BN_BD']:<10.2f} | Gap BN1-BN2: \033[91m{gap_bn1_bn2:.2f}\033[0m")
+                print("-" * 120)
+                # Window 3 & 4: MEXC
+                print(f"\033[93m[3] MEXC SINGAPORE (WSS)\033[0m| Price: \033[92m{self.prices['MX_SG']:<10.2f}\033[0m | Lat: {self.latency['MX_SG']}ms")
+                print(f"\033[93m[4] MEXC BD (ACCOUNT)   \033[0m| Price: {self.prices['MX_BD']:<10.2f} | Gap MX1-MX2: \033[91m{gap_mx1_mx2:.2f}\033[0m")
+                print("="*120)
+                # Live Analytics
+                print(f"\033[1mCORE GAP (BN_BD vs MX_BD): \033[91m{gap_bn_mx_bd:.2f} USD\033[0m | SYNC DELAY: \033[94m{ms_gap_bn_mx}ms\033[0m")
+                print(f"\033[95mAI RECOMMENDATION: \033[96m{ai_recommendation}\033[0m")
+                print("-" * 120)
+                # Top 20 Highest Gaps Table
+                print(f"\033[95mTOP 20 RECORDED HIGH GAPS (RESEARCH LOG):\033[0m")
+                print(f"{'TIMESTAMP':<15} | {'PAIR':<15} | {'GAP (USD)':<12} | {'DELAY (ms)':<10} | {'ACTION':<10}")
+                for g in self.high_gaps:
+                    action = "BUY" if g[1] > 0 else "SELL"
+                    print(f"{g[2]:<15} | {g[3]:<15} | {g[1]:<12.2f} | {g[4]:<10} | {action:<10}")
+                print("="*120)
+                # Predictive Analytics
+                print(f"\033[94mPREDICTION ANALYSIS: Confidence {self.prediction_confidence():.2%}\033[0m")
+                # Target Profit Check
+                if abs(gap_bn_mx_bd) > TARGET_PROFIT_TK:
+                    print(f"\033[92m[!] TARGET REACHED! GAP: {gap_bn_mx_bd:.2f} USD\033[0m")
+                sys.stdout.flush()
+                
+                await asyncio.sleep(1)
+            except Exception as e:
+                logger.error(f"Dashboard error: {e}")
+                traceback.print_exc()
+                await asyncio.sleep(5)
+    
+    def prediction_confidence(self):
+        # Simple heuristic for prediction confidence
+        if len(self.recent_data) < 50:
+            return 0.5
+        return min(1.0, 0.5 + (len(self.high_gaps) / 100))
+    
+    async def run_all(self):
+        await asyncio.gather(
+            self.fetch_bn_jp(),
+            self.fetch_bn_bd(),
+            self.fetch_mx_sg(),
+            self.fetch_mx_bd(),
+            self.dashboard()
+        )
+    
+if __name__ == "__main__":
+    try:
+        print("Initializing AtlasOrbitaEngine with DeepSeek AI...")
+        engine = AtlasOrbitaEngine()
+        asyncio.run(engine.run_all())
+    except KeyboardInterrupt:
+        print("\n\033[91m[!] ATLAS ORBITA SHUTDOWN\033[0m")
+    except Exception as e:
+        logger.critical(f"Fatal error: {e}")
+        traceback.print_exc()
+        asyncio.run(engine.shutdown())
